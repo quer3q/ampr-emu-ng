@@ -296,7 +296,7 @@ of `/metrics` and in the black box; the full list is at `FsEvents` in
 | --- | --- |
 | `o s l a r` | Path hooks: open, stat, lstat, access, reachability. |
 | `O A` | libc `_open`, `_openat`. |
-| `L` | The runtime's own open of an indexed loose file. |
+| `L` | The runtime's own open of an indexed loose file, with the SCE error of the failed open. |
 | `R` | An APR path that did not resolve. |
 | `E` | A failed APR job; the path is the reason. |
 | `J` | An APR call that returned an error (first 64): lookup `w` wait, `u` submit, `n` native batch. |
@@ -310,7 +310,7 @@ of `/metrics` and in the black box; the full list is at `FsEvents` in
 | `U` | A failed `getdents` or `getdirentries` on a virtual directory fd, lookup `d`: path `read <directory> rc=0x<8 hex>`. Each distinct result of a directory is kept once, `/fsfail` counts the repeats. Lookup `x`: path `realfail <directory> errno=<n>`, the physical `getdents` behind the directory failed with `n`, so the listing goes on with the packed entries only. A first EINVAL (a caller buffer below the filesystem's block size) is not logged: the directory is read again through the 64 KiB listing window, and only a failure of that read logs `realfail`. |
 | `P` | A failed game thread creation: lookup `s` scePthreadCreate, `p` pthread_create, `r` its retry, `h` the `/threads` probe (black box only). |
 | `V` | Save data (`rt/save.rs`), lookup `-`: `save icon <path> rc=0x<8 hex>` for an icon handed over as bytes, packed or a loose one whose path the service refused (`-1`: not read; that retry shows `save SaveIconByPath rc=0x809f000e`, the service's answer, before the hook's own); `save <call> in` and `save <call> rc=0x<8 hex>` on entry to and return from each probed save or dialog call, so a call with an `in` and no answer is the one a game is stuck in; `save Mount3 arg` (the request's first 5 words: blocks, systemBlocks and the mode in the low half of the 5th), `dir`, `point` and `save Umount2 point` for the mounts (debug probe), so a point mounted more often than unmounted shows; `save Mount3 systemBlocks 0 rc=0x<8 hex>` for a refused creating mount sent again with systemBlocks 0. Counters: `save_mounts`, `save_busy`, `save_system_blocks_zeroed`, `save_icon_bytes`, `save_icon_skipped`, and the answer codes `save_icon_last_result`, `save_icon_path_last_result` (hex). |
-| `Q` | Packed fd and open failures: `H` raw SCE error of a packed open, `R` errno of a physical open (`fs` ring only), `S` the 320-slot packed-fd table full. |
+| `Q` | Packed fd and open failures: `H` raw SCE error of a packed open, `R` errno of a physical open (`fs` ring only; EMFILE and ENFILE are kept as their SCE code in `/fsfail` and the black box, after one retry with the runtime's idle fds closed: `open_fd_retried`, `open_fd_rescued`), `S` the 320-slot packed-fd table full. |
 
 Lookup letters of path hooks: `h` index hit, `m` miss the index answers,
 `M` miss sent to the filesystem, `d` directory, `n` index not ready, `x`

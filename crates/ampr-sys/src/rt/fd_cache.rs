@@ -476,14 +476,39 @@ pub fn ampr_index_fd_open_budget_effective_cap() -> usize {
 }
 
 pub fn ampr_index_fd_open_budget_set_effective_cap(cap: usize) {
-    let cap = clamp_cap(cap, BUDGET_CAP).max(BUDGET_MIN_CAP);
+    let cap = clamp_cap(cap, BUDGET_CAP)
+        .max(BUDGET_MIN_CAP)
+        .min(BUDGET_CEIL.load(Relaxed));
     if cap > BUDGET_EFF.swap(cap, AcqRel) {
         note_progress();
     }
 }
 
 pub fn ampr_index_fd_cache_set_effective_cap(cap: usize) {
-    CACHE_EFF.store(clamp_cap(cap, CACHE_CAP), Relaxed);
+    let ceil = caps_for_budget(BUDGET_CEIL.load(Relaxed)).cache_cap;
+    CACHE_EFF.store(clamp_cap(cap, CACHE_CAP).min(ceil), Relaxed);
+}
+
+/// The budget the pressure regrowth returns to: BUDGET_CAP, or the floor
+/// (13 fds, 12 cached) in plain mode.
+static BUDGET_CEIL: AtomicUsize = AtomicUsize::new(BUDGET_CAP);
+
+/// Plain mode (no packs): every file the game opens is a real fd in the
+/// same table as the cache's, where retail AMPR holds none. A title there
+/// failed opens with EMFILE at 266 open fds (its own limit, getrlimit said
+/// 13,952) while the cache could hold 45 of them.
+pub fn ampr_index_fd_plain_mode() {
+    BUDGET_CEIL.store(BUDGET_MIN_CAP, Relaxed);
+    BUDGET_EFF.store(BUDGET_MIN_CAP, Relaxed);
+    ampr_index_fd_cache_set_effective_cap(CACHE_CAP);
+}
+
+/// A game open the system refused for lack of fds: the same step as for
+/// the runtime's own (shrink the budget, close every idle cached fd), so
+/// the caller can try once more. The fds closed.
+pub fn ampr_index_fd_release_for_game() -> usize {
+    ampr_index_fd_cache_mark_open_pressure(ampr_index_fd_cache_stats().open + uncached_open());
+    ampr_index_fd_cache_release_idle_percent(OPEN_PRESSURE_IDLE_CLOSE_PERCENT)
 }
 
 pub fn ampr_index_fd_pressure_current_caps() -> PressureCaps {
@@ -807,13 +832,14 @@ unsafe fn open_indexed_or_real(
     if fd >= 0 {
         return Ok(Some(fd));
     }
-    // 'L': the runtime's own open of an indexed loose file, by its stored path.
-    super::stats::fs_event(b'L', b'h', fd as i64, view.path);
-    Ok(Some(if fd == -1 {
-        sce_errno_from_posix(errno())
-    } else {
-        fd
-    }))
+    // errno first: the debug log below can write the black box file.
+    let err = errno();
+    super::stats::open_failed_errno(err);
+    let code = if fd == -1 { sce_errno_from_posix(err) } else { fd };
+    // 'L': the runtime's own open of an indexed loose file, by its stored
+    // path, with the SCE error (it logged only -1 before).
+    super::stats::fs_event(b'L', b'h', code as i64, view.path);
+    Ok(Some(code))
 }
 
 /// Returns a pinned cached fd for file `id`, opening it when `allow_open`

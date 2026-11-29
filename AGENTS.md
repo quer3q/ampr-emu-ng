@@ -340,7 +340,7 @@ CI (`.github/workflows/build.yml`) runs the same commands; a pushed `v*` tag cre
    stacks; v0.4.0 overflowed a save thread's), and when any function in
    the PRX has a frame of 16 KiB (0x4000) or more, a guard page's size
    (no stack probes). It also sums four chains
-   against 0x1000 each: the packed open (0x878 release, 0x878 debug), the
+   against 0x1000 each: the packed open (0x898 release, 0x898 debug), the
    packed POSIX read on the caller's thread (`READ_CHAIN`, 0x720 release,
    0x720 debug), and the save icon's packed read under the icon hook
    (`ICON_READ_CHAIN`, 0xb78 release, 0x7e8 debug), and the module loader

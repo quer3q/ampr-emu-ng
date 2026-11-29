@@ -532,6 +532,10 @@ pub(crate) mod probe {
         push(name);
         match rc {
             None => push(b" in"),
+            // A handle (CreateTransactionResource): one line for all of them,
+            // where each new handle took its own of the 96 /fsfail lines and
+            // pushed out a failed Umount2's.
+            Some(rc) if rc > 0 => push(b" rc=handle"),
             Some(rc) => {
                 push(b" rc=0x");
                 let v = rc as u32;

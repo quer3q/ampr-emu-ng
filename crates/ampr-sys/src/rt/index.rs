@@ -2486,7 +2486,12 @@ unsafe fn open_with(
     let saved_errno = errno();
     let mut pbuf: EntryPath = [0; PATH_BUF];
     let mut l = unsafe { lookup_resident(path, &mut pbuf, true) };
-    let fd = unsafe { open_resolved(&mut l, &mut pbuf, path, flags, mode, real) };
+    let mut virt = false;
+    let mut fd = unsafe { open_resolved(&mut l, &mut pbuf, path, flags, mode, real, &mut virt) };
+    // A full packed-fd table is EMFILE too, but closing real fds frees no slot.
+    if fd < 0 && !virt && matches!(errno(), EMFILE | ENFILE) {
+        fd = unsafe { retry_after_fd_release(&mut l, &mut pbuf, path, flags, mode, real) };
+    }
     if fd >= 0 {
         set_errno(saved_errno);
     }
@@ -2729,7 +2734,7 @@ unsafe fn hit_call(
 /// `l` from a lazy `lookup_resident`: a file hit has a null `entry.path`,
 /// read into `pbuf` only when the open falls back to the real file
 /// (`hit_path`), or for a loose hit, when its own spelling is not found
-/// (`loose_call`).
+/// (`loose_call`). `handled` is set when the pack answered (a virtual fd).
 unsafe fn open_resolved(
     l: &mut Lookup,
     pbuf: &mut EntryPath,
@@ -2737,14 +2742,14 @@ unsafe fn open_resolved(
     flags: c_int,
     mode: SceKernelMode,
     real: RealOpen,
+    handled: &mut bool,
 ) -> c_int {
     let dir_flag = flags & O_DIRECTORY != 0;
-    let mut handled = false;
     match l.state {
         Resident::Directory => {
             if !dir_path_in(published(), l, pbuf) {
                 io_lookup(l);
-                return unsafe { open_resolved(l, pbuf, path, flags, mode, real) };
+                return unsafe { open_resolved(l, pbuf, path, flags, mode, real, handled) };
             }
             stats::add(stats::Stat::OpenDirectory, 1);
             let mut canon = [0u8; RUNTIME_PATH_CAPACITY];
@@ -2754,8 +2759,8 @@ unsafe fn open_resolved(
             }
             let canon: *const c_char = canon.as_ptr().cast();
             if directory_open_flags(flags) && l.packs_ready() {
-                let rc = unsafe { ampr_pack_open_directory(canon, flags, mode, &mut handled) };
-                if handled {
+                let rc = unsafe { ampr_pack_open_directory(canon, flags, mode, handled) };
+                if *handled {
                     return posix_return_from_sce(rc);
                 }
             }
@@ -2768,7 +2773,7 @@ unsafe fn open_resolved(
                 if rw::app0_writable() && !unsafe { hit_is_packed(l) } {
                     return match unsafe { open_hit_path(l, pbuf, path, flags, mode, real) } {
                         Some(fd) => fd,
-                        None => unsafe { open_resolved(l, pbuf, path, flags, mode, real) },
+                        None => unsafe { open_resolved(l, pbuf, path, flags, mode, real, handled) },
                     };
                 }
                 set_errno(ENOTDIR);
@@ -2780,9 +2785,9 @@ unsafe fn open_resolved(
             stats::add(stats::Stat::OpenHit, 1);
             if l.packs_ready() {
                 let rc = unsafe {
-                    ampr_pack_try_open_indexed(l.file_id, &l.entry, flags, mode, &mut handled)
+                    ampr_pack_try_open_indexed(l.file_id, &l.entry, flags, mode, handled)
                 };
-                if handled {
+                if *handled {
                     stats::add(stats::Stat::OpenVirtual, 1);
                     #[cfg(feature = "mem_report")]
                     if rc < 0 {
@@ -2792,7 +2797,7 @@ unsafe fn open_resolved(
                 }
             }
             let Some(mut fd) = (unsafe { open_hit_path(l, pbuf, path, flags, mode, real) }) else {
-                return unsafe { open_resolved(l, pbuf, path, flags, mode, real) };
+                return unsafe { open_resolved(l, pbuf, path, flags, mode, real, handled) };
             };
             // A loose file the game unlinked, then removed its real parent:
             // the index still lists both, so make the parents and retry once.
@@ -2805,9 +2810,7 @@ unsafe fn open_resolved(
                 fd = unsafe { create_in_indexed_parent(l.entry.path, flags, mode, real) };
             }
             if fd < 0 {
-                stats::add(stats::Stat::OpenRealFailed, 1);
-                #[cfg(feature = "mem_report")]
-                stats::fs_event(b'Q', b'R', errno() as i64, path);
+                stats::real_open_failed(path);
             }
             fd
         }
@@ -2821,8 +2824,8 @@ unsafe fn open_resolved(
             }
             if directory_open_flags(flags) && l.pack_miss() {
                 let rc =
-                    unsafe { ampr_pack_open_virtual_directory(path, flags, mode, &mut handled) };
-                if handled {
+                    unsafe { ampr_pack_open_virtual_directory(path, flags, mode, handled) };
+                if *handled {
                     return posix_return_from_sce(rc);
                 }
             }
@@ -2847,20 +2850,53 @@ unsafe fn open_resolved(
                 1,
             );
             if directory_open_flags(flags) && unsafe { has_app0_root(path) } && l.packs_ready() {
-                let rc = unsafe { ampr_pack_open_directory(path, flags, mode, &mut handled) };
-                if handled {
+                let rc = unsafe { ampr_pack_open_directory(path, flags, mode, handled) };
+                if *handled {
                     return posix_return_from_sce(rc);
                 }
             }
             let fd = unsafe { real(path, flags, mode) };
             if fd < 0 {
-                stats::add(stats::Stat::OpenRealFailed, 1);
-                #[cfg(feature = "mem_report")]
-                stats::fs_event(b'Q', b'R', errno() as i64, path);
+                stats::real_open_failed(path);
             }
             fd
         }
     }
+}
+
+/// A game open the system refused for lack of fds (EMFILE, ENFILE): the
+/// runtime closes its idle cached fds and the whole open runs once more,
+/// so the retry takes the path the failed open took (the stored spelling
+/// of a hit, an indexed parent of a create); an fd-less open created
+/// nothing. Retail AMPR holds no fds in the game's table, so a title near
+/// its own limit is owed ours back. -1 with errno kept when nothing could
+/// be closed.
+#[cold]
+#[inline(never)]
+unsafe fn retry_after_fd_release(
+    l: &mut Lookup,
+    pbuf: &mut EntryPath,
+    path: *const c_char,
+    flags: c_int,
+    mode: SceKernelMode,
+    real: RealOpen,
+) -> c_int {
+    let err = errno();
+    stats::open_failed_errno(err);
+    if super::fd_cache::ampr_index_fd_release_for_game() == 0 {
+        set_errno(err);
+        return -1;
+    }
+    stats::add(stats::Stat::OpenFdRetried, 1);
+    let fd = unsafe { open_resolved(l, pbuf, path, flags, mode, real, &mut false) };
+    if fd >= 0 {
+        stats::add(stats::Stat::OpenFdRescued, 1);
+    } else {
+        let again = errno();
+        stats::open_failed_errno(again);
+        set_errno(again);
+    }
+    fd
 }
 
 /// `access` on an indexed file or directory: 0 or the errno. Packed files

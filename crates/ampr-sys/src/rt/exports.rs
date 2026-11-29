@@ -1310,46 +1310,21 @@ mod mem_report {
                 .kv("pool_alloc_failed", im::pool_alloc_failed());
         }
         {
-            // The descriptor table limit (getrlimit RLIMIT_NOFILE, 0 when
-            // libkernel lacks it), how many real fds are open and the
-            // highest one (fstat on 0..scan, the limit or 1024, at most
-            // 4096). Virtual pack fds are above the table and not counted.
-            #[repr(C)]
-            struct Rlimit {
-                cur: i64,
-                max: i64,
-            }
-            type RlimitFn = unsafe extern "C" fn(c_int, *mut Rlimit) -> c_int;
-            type FstatFn = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
-            let mut lim = Rlimit { cur: 0, max: 0 };
-            let limit = match unsafe { super::super::sys::resolve_kernel::<RlimitFn>(c"getrlimit") }
-            {
-                Some(f) if unsafe { f(8, &mut lim) } == 0 && lim.cur > 0 => lim.cur as usize,
-                _ => 0,
-            };
-            let scan = if limit != 0 { limit.min(4096) } else { 1024 };
-            // fstat, not fcntl: the libkernel fcntl entry returned -1 for
-            // every fd here, even the pack volumes'.
-            let fstat = unsafe {
-                super::super::sys::kernel_slot::<FstatFn>(super::super::sys::hook::fstat)
-            }
-            .or_else(|| unsafe { super::super::sys::resolve_kernel::<FstatFn>(c"fstat") });
-            let (mut open, mut highest) = (0u64, 0u64);
-            #[repr(C, align(16))]
-            struct StatBuf([u8; 512]);
-            let mut st = StatBuf([0; 512]);
-            if let Some(f) = fstat {
-                for fd in 0..scan as c_int {
-                    if unsafe { f(fd, st.0.as_mut_ptr().cast()) } == 0 {
-                        open += 1;
-                        highest = fd as u64;
-                    }
-                }
-            }
+            let (limit, open, highest, scan) = super::super::stats::fd_table_scan(4096);
             out.kv("fd_limit", limit as u64)
                 .kv("fd_open", open)
                 .kv("fd_highest_open", highest)
-                .kv("fd_scanned", scan as u64);
+                .kv("fd_scanned", scan as u64)
+                .kv(
+                    "fd_runtime_open",
+                    (super::super::fd_cache::ampr_index_fd_cache_stats().open
+                        + super::super::fd_cache::ampr_index_fd_uncached_open_count())
+                        as u64,
+                )
+                .kv(
+                    "fd_cache_cap",
+                    super::super::fd_cache::ampr_index_fd_pressure_current_caps().cache_cap as u64,
+                );
         }
         {
             let (live, ceiling, idle) = super::super::reactor::pread_pool_state();
@@ -1575,6 +1550,9 @@ pub unsafe extern "C" fn module_start(_args: usize, _argp: *const c_void) -> c_i
     unsafe { super::tune::load() };
     // Before any hook: the mode picks the hooks and the notification text.
     unsafe { super::pack::select_pack_format() };
+    if !super::pack::packs_present() {
+        super::fd_cache::ampr_index_fd_plain_mode();
+    }
     // Writable /app0: before the hooks, which consult it.
     unsafe { super::rw::init() };
     #[cfg(feature = "mem_report")]

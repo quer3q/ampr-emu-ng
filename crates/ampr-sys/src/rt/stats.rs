@@ -279,6 +279,19 @@ stats! {
     OpenDirectory = "open_directory",
     OpenVirtual = "open_virtual",
     OpenRealFailed = "open_real_failed",
+    /// Debug: real opens the system refused for lack of fds (EMFILE,
+    /// ENFILE), from the path hooks and the runtime's own loose opens, and
+    /// the open fds counted over the whole table at the first 8 of them
+    /// (`open_fd_exhausted`), the most seen and the highest fd.
+    OpenFdExhausted = "open_fd_exhausted",
+    FdExhaustedOpenMax = "fd_exhausted_open_max",
+    FdExhaustedHighest = "fd_exhausted_highest",
+    /// The runtime's own real fds (fd cache and uncached opens) at those 8
+    /// counts, the most seen; game opens retried after the runtime closed
+    /// its idle cached fds, and those that then opened.
+    FdExhaustedRuntime = "fd_exhausted_runtime",
+    OpenFdRetried = "open_fd_retried",
+    OpenFdRescued = "open_fd_rescued",
     /// Where a pack job's time goes besides disk and decode: submit to the
     /// first worker pick (queue wait), worker time inside its read steps
     /// (planning, decode, copies), and the copies of decoded bytes into the
@@ -746,6 +759,93 @@ pub(crate) fn fs_note(op: u8, how: u8, rc: i64, path: *const core::ffi::c_char) 
     }
     #[cfg(not(feature = "mem_report"))]
     let _ = (op, how, rc, path);
+}
+
+/// The descriptor table limit (getrlimit RLIMIT_NOFILE, 0 when libkernel
+/// lacks it), how many real fds are open and the highest one, and the fds
+/// scanned (fstat on 0..scan: the limit or 1024, at most `max_scan`).
+/// Virtual pack fds are above the table and not counted.
+#[inline(never)]
+pub(crate) fn fd_table_scan(max_scan: usize) -> (usize, u64, u64, usize) {
+    use super::sys::{hook, kernel_slot, resolve_kernel};
+    use core::ffi::{c_int, c_void};
+    #[repr(C)]
+    struct Rlimit {
+        cur: i64,
+        max: i64,
+    }
+    type RlimitFn = unsafe extern "C" fn(c_int, *mut Rlimit) -> c_int;
+    type FstatFn = unsafe extern "C" fn(c_int, *mut c_void) -> c_int;
+    let mut lim = Rlimit { cur: 0, max: 0 };
+    let limit = match unsafe { resolve_kernel::<RlimitFn>(c"getrlimit") } {
+        Some(f) if unsafe { f(8, &mut lim) } == 0 && lim.cur > 0 => lim.cur as usize,
+        _ => 0,
+    };
+    let scan = if limit != 0 { limit.min(max_scan) } else { 1024 };
+    // fstat, not fcntl: the libkernel fcntl entry returned -1 for every fd
+    // here, even the pack volumes'.
+    let fstat = unsafe { kernel_slot::<FstatFn>(hook::fstat) }
+        .or_else(|| unsafe { resolve_kernel::<FstatFn>(c"fstat") });
+    let (mut open, mut highest) = (0u64, 0u64);
+    #[repr(C, align(16))]
+    struct StatBuf([u8; 512]);
+    let mut st = StatBuf([0; 512]);
+    if let Some(f) = fstat {
+        for fd in 0..scan as c_int {
+            if unsafe { f(fd, st.0.as_mut_ptr().cast()) } == 0 {
+                open += 1;
+                highest = fd as u64;
+            }
+        }
+    }
+    (limit, open, highest, scan)
+}
+
+/// Debug: a real open that failed with `err`. EMFILE and ENFILE are counted
+/// and, the first 8 times, the whole fd table is counted at that moment: a
+/// title's save file open failed EMFILE while /metrics, read later, saw 259
+/// of 13,952 fds open.
+#[inline(always)]
+pub(crate) fn open_failed_errno(err: core::ffi::c_int) {
+    if ON && (err == super::sys::EMFILE || err == super::sys::ENFILE) {
+        open_fd_exhausted();
+    }
+}
+
+/// A path hook's real open of `path` failed: `open_real_failed`, and in
+/// debug a `Q R` event with its errno, kept in /fsfail and the black box
+/// (as the SCE code) only for EMFILE and ENFILE. errno is kept for the
+/// caller.
+#[inline(always)]
+pub(crate) fn real_open_failed(path: *const core::ffi::c_char) {
+    add(Stat::OpenRealFailed, 1);
+    #[cfg(feature = "mem_report")]
+    {
+        // EMFILE and ENFILE are counted by the retry that follows
+        // (`retry_after_fd_release` in rt/index.rs).
+        let err = super::sys::errno();
+        let kept = err == super::sys::EMFILE || err == super::sys::ENFILE;
+        let rc = if kept { super::sys::sce_errno(err) as i64 } else { err as i64 };
+        fs_event(b'Q', b'R', rc, path);
+        super::sys::set_errno(err);
+    }
+    #[cfg(not(feature = "mem_report"))]
+    let _ = path;
+}
+
+#[cold]
+#[inline(never)]
+fn open_fd_exhausted() {
+    if VALUES[Stat::OpenFdExhausted as usize].fetch_add(1, Relaxed) < 8 {
+        // 4096 as /metrics: fds are handed out lowest first, and a scan to
+        // the 13,952 limit would stall the game thread whose open failed.
+        let (_, open, highest, _) = fd_table_scan(4096);
+        max(Stat::FdExhaustedOpenMax, open);
+        max(Stat::FdExhaustedHighest, highest);
+        let runtime = super::fd_cache::ampr_index_fd_cache_stats().open
+            + super::fd_cache::ampr_index_fd_uncached_open_count();
+        max(Stat::FdExhaustedRuntime, runtime as u64);
+    }
 }
 
 /// Appends one event to the FS_LOG ring.
