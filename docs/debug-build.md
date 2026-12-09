@@ -298,7 +298,7 @@ of `/metrics` and in the black box; the full list is at `FsEvents` in
 | `O A` | libc `_open`, `_openat`. |
 | `L` | The runtime's own open of an indexed loose file, with the SCE error of the failed open. |
 | `R` | An APR path that did not resolve. |
-| `E` | A failed APR job; the path is the reason. |
+| `E` | A failed APR job; the path is the reason. A read the index size cannot hold (`software-read-prepare`) names it: `fid=<hex> off=<hex> len=<hex> size=<hex>` and the file's path. |
 | `J` | An APR call that returned an error (first 64): lookup `w` wait, `u` submit, `n` native batch. |
 | `K` | A module load. Lookup `-`: the name the game asked for; `h`: the index path tried first after an ENOENT. |
 | `G` | A gather/scatter retry resolved to another file or offset. |

@@ -128,6 +128,79 @@ pub(crate) fn apr_backend_read_error_is_missing_path(rc: c_int) -> bool {
     rc == SCE_KERNEL_ERROR_ENOENT || rc == SCE_KERNEL_ERROR_ENOTDIR
 }
 
+// ---- debug text of a failed read preparation ----
+
+/// Writes the NUL-terminated trace text "software-read-prepare fid=<hex>
+/// off=<hex> len=<hex> size=<hex|?> <path>" into `buf` and returns its start.
+/// What does not fit (a long path) is cut, and the text always ends in a NUL
+/// inside `buf`, whatever `buf` held before. The numbers come first so
+/// `fs_fail`'s 128-byte dedup key keeps them.
+fn prepare_failure_text(
+    buf: &mut [u8],
+    fileId: u32,
+    offset: u64,
+    length: u64,
+    size: Option<u64>,
+    path: &[u8],
+) -> *const c_char {
+    let mut n = 0usize;
+    let mut put = |s: &[u8]| {
+        let room = buf.len().saturating_sub(1 + n);
+        let k = s.len().min(room);
+        buf[n..n + k].copy_from_slice(&s[..k]);
+        n += k;
+    };
+    let hex = |put: &mut dyn FnMut(&[u8]), v: u64| {
+        let digits = (64 - (v | 1).leading_zeros()).div_ceil(4);
+        for i in (0..digits).rev() {
+            put(&[b"0123456789abcdef"[((v >> (i * 4)) & 0xf) as usize]]);
+        }
+    };
+    put(b"software-read-prepare fid=");
+    hex(&mut put, fileId as u64);
+    put(b" off=");
+    hex(&mut put, offset);
+    put(b" len=");
+    hex(&mut put, length);
+    put(b" size=");
+    match size {
+        Some(s) => hex(&mut put, s),
+        None => put(b"?"),
+    }
+    put(b" ");
+    put(path);
+    // n <= buf.len() - 1: `put` leaves the last byte free.
+    buf[n] = 0;
+    buf.as_ptr().cast()
+}
+
+/// The reason text of a failed `apr_prepare_aio_read_desc` for the debug
+/// trace's `E` line: the read, the size the index has for the file and the
+/// file's path, so a read past the end of a file names it. One index read, on
+/// the failure only. A release build keeps the plain reason. The text is built
+/// in `text`, which the caller keeps until the event is logged (`fs_event`
+/// copies it).
+pub(crate) fn apr_prepare_failure_reason(
+    text: &mut [u8; 128],
+    fileId: u32,
+    offset: u64,
+    length: u64,
+) -> *const c_char {
+    if !cfg!(feature = "mem_report") {
+        return c"software-read-prepare".as_ptr();
+    }
+    let mut entry: FileEntryView = unsafe { core::mem::zeroed() };
+    let mut path: crate::rt::fd_cache::EntryPath = [0; ampr_format::source::PATH_BUF];
+    let rc = unsafe { ampr_index_get_entry_view_path(fileId, &mut entry, &mut path) };
+    if rc != 0 || entry.path.is_null() {
+        return prepare_failure_text(text, fileId, offset, length, None, b"");
+    }
+    let name = unsafe {
+        core::slice::from_raw_parts(entry.path.cast::<u8>(), entry.path_length as usize)
+    };
+    prepare_failure_text(text, fileId, offset, length, Some(entry.size as u64), name)
+}
+
 pub(crate) fn apr_prepare_aio_read_desc(
     _jobId: u64,
     fileId: u32,
@@ -188,3 +261,50 @@ const _: () = {
     assert!(!apr_read_is_single_quantum_full_file(0, Q + 1, Q + 1));
     assert!(!apr_read_is_single_quantum_full_file(0, Q / 2, Q));
 };
+
+#[cfg(test)]
+mod prepare_failure_tests {
+    use super::*;
+
+    fn text(buf: &mut [u8], size: Option<u64>, path: &[u8]) -> String {
+        let p = prepare_failure_text(buf, 0x5a, 0x1000, 0x200, size, path);
+        unsafe { core::ffi::CStr::from_ptr(p) }
+            .to_str()
+            .unwrap()
+            .into()
+    }
+
+    /// The numbers are hex, the size is the index's, the path follows.
+    #[test]
+    fn names_the_read_the_size_and_the_file() {
+        let mut buf = [0u8; 128];
+        assert_eq!(
+            text(&mut buf, Some(0x800), b"/app0/a/b.pak"),
+            "software-read-prepare fid=5a off=1000 len=200 size=800 /app0/a/b.pak"
+        );
+        assert_eq!(
+            text(&mut buf, None, b""),
+            "software-read-prepare fid=5a off=1000 len=200 size=? "
+        );
+        let p = prepare_failure_text(&mut buf, 0, 0, 0, Some(0), b"");
+        let s = unsafe { core::ffi::CStr::from_ptr(p) }.to_str().unwrap();
+        assert_eq!(s, "software-read-prepare fid=0 off=0 len=0 size=0 ");
+    }
+
+    /// A long path or a small buffer is cut, never overrun, and the text
+    /// stays NUL-terminated.
+    #[test]
+    fn a_long_path_is_cut_and_the_text_ends_in_nul() {
+        let long = [b'x'; 400];
+        let mut buf = [0u8; 128];
+        let s = text(&mut buf, Some(u64::MAX), &long);
+        assert_eq!(s.len(), 127);
+        assert!(s.starts_with(
+            "software-read-prepare fid=5a off=1000 len=200 size=ffffffffffffffff "
+        ));
+        assert_eq!(buf[127], 0);
+        let mut small = [0u8; 24];
+        let s = text(&mut small, Some(1), b"/app0/x");
+        assert_eq!((s.as_str(), small[23]), ("software-read-prepare f", 0));
+    }
+}

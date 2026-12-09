@@ -548,7 +548,8 @@ pub(crate) fn now() -> u64 {
 /// Path hook calls, newest last, debug only. Op: b'o' open, b's' stat,
 /// b'l' lstat, b'a' access, b'r' reachability, b'O'/b'A' libc _open/_openat;
 /// and from the runtime itself b'L' its open of an indexed loose file, b'R'
-/// an APR path that did not resolve, b'E' a failed APR job (path = reason),
+/// an APR path that did not resolve, b'E' a failed APR job (path = reason; for
+/// `software-read-prepare` also the read, the index size and the file's path),
 /// b'K' a module load: lookup b'-' the name the game asked for with the
 /// final result; b'h' the index hit's stored path when its load failed with
 /// ENOENT and the name, whose bytes differ (case or a normalized spelling),

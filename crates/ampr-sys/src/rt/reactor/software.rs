@@ -539,9 +539,16 @@ impl AprAioReactor {
             &mut logicalRead,
             &mut prepareRc,
         ) {
+            let mut text = [0u8; 128];
+            let reason = apr_prepare_failure_reason(
+                &mut text,
+                effectiveRead.fileId,
+                effectiveRead.offset,
+                effectiveRead.length,
+            );
             self.set_command_error(
                 unsafe { &mut *j },
-                c"software-read-prepare".as_ptr(),
+                reason,
                 prepareRc,
                 opOffset,
                 0,
