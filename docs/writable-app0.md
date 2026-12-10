@@ -9,8 +9,9 @@ A game never writes files that are in its packs, so writes only need the
 real filesystem, and packed files stay read-only. On a read-only /app0 the
 runtime behaves as upstream: an index hit is served from the index or the
 pack, an authoritative miss returns ENOENT without touching the
-filesystem, and `access(W_OK)` on a hit returns EROFS. The one exception
-is an APR resolve of a loose file, which stats it in every mode (below).
+filesystem, and `access(W_OK)` on a hit returns EROFS. Two exceptions: an
+APR resolve of a loose file stats it in every mode (below), and indexed
+loose files stay as indexed ([Read-only /app0](#read-only-app0)).
 
 ## Detection
 
@@ -68,7 +69,32 @@ while the image lacked it, resolved it and aborted on that read. A
 resolve of a loose file costs one stat; packed files are answered from
 the index. The resolved size is still the index's, because APR reads
 check their range against it, so a loose file whose size differs from
-the index fails its read.
+the index fails its read. On a read-only /app0 such a file resolves to
+ENOENT instead (below).
+
+## Read-only /app0
+
+When `access("/app0", W_OK)` fails, the runtime keeps every indexed loose
+file as the index lists it, as a retail read-only /app0 does: `unlink` of
+one, `rename` with one or with an indexed directory on either side, and
+an open that writes or truncates one (`O_WRONLY`, `O_RDWR`, `O_TRUNC`)
+fail with EROFS (`ro_refused` and `ro_open_refused` in `rt/index.rs`).
+An exclusive create of one (`O_CREAT | O_EXCL`) fails with EEXIST.
+A read-only `O_CREAT` open of a missing one does not create it. An APR
+resolve of a loose file whose live size differs from the index answers
+ENOENT. Files the index does not list are not affected, and packed files
+keep the upstream answers.
+
+The reason is a mount that answers W_OK with EPERM yet takes writes: a
+ShadowMount folder install. Unreal titles there (Demon Slayer -Kimetsu
+no Yaiba- The Hinokami Chronicles, Scarlet Nexus) resolved
+`apk/saved/config/ps5/gameusersettings.ini`, deleted it before the APR
+read and aborted on every other launch (`fs E ... indexed-path-missing`,
+issue #130); the read-only images of the same titles booted every time.
+The delete must go through a hooked call (`unlink`, `rename`): the debug
+trace logs each one on /app0 (op letters `u` and `n`,
+[debug-build.md](debug-build.md)). `sceKernelUnlink`, `sceKernelRename`,
+`rmdir` and `truncate` are not hooked.
 
 ## Creating a file
 

@@ -3,7 +3,8 @@
 //! packs, so a write only needs the real filesystem: a miss is never
 //! authoritative, and a create in a packed-only directory makes its real
 //! parents first. Every use is gated on `app0_writable()`; a read-only
-//! /app0 pays one Relaxed load and answers as upstream.
+//! /app0 answers as upstream, except that it keeps indexed loose files as
+//! indexed (`ro_refused` in rt/index.rs).
 
 use super::sys;
 use core::ffi::{c_char, c_int};

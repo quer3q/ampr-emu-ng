@@ -550,6 +550,9 @@ pub(crate) fn now() -> u64 {
 /// and from the runtime itself b'L' its open of an indexed loose file, b'R'
 /// an APR path that did not resolve, b'E' a failed APR job (path = reason; for
 /// `software-read-prepare` also the read, the index size and the file's path),
+/// b'u' unlink and b'n' either side of a rename on /app0 (rt/index.rs
+/// `unlink_impl`, `rename_impl`, logged through `fs_note` whatever the
+/// result),
 /// b'K' a module load: lookup b'-' the name the game asked for with the
 /// final result; b'h' the index hit's stored path when its load failed with
 /// ENOENT and the name, whose bytes differ (case or a normalized spelling),

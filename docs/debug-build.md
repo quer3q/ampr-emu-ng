@@ -297,6 +297,7 @@ of `/metrics` and in the black box; the full list is at `FsEvents` in
 | `o s l a r` | Path hooks: open, stat, lstat, access, reachability. |
 | `O A` | libc `_open`, `_openat`. |
 | `L` | The runtime's own open of an indexed loose file, with the SCE error of the failed open. |
+| `u n` | An unlink (`u`) or either side of a rename (`n`) on an /app0 path, logged whatever the result, each distinct path once. On a read-only /app0 one of an indexed loose file (lookup `h`), or for a rename an indexed directory (`d`), is refused with EROFS ([writable-app0.md](writable-app0.md#read-only-app0)). |
 | `R` | An APR path that did not resolve. |
 | `E` | A failed APR job; the path is the reason. A read the index size cannot hold (`software-read-prepare`) names it: `fid=<hex> off=<hex> len=<hex> size=<hex>` and the file's path. |
 | `J` | An APR call that returned an error (first 64): lookup `w` wait, `u` submit, `n` native batch. |

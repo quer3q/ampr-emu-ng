@@ -34,7 +34,14 @@ behaves as upstream. The exception: an APR resolve of a loose file stats
 it in every mode (`live_loose_resolve` in `rt/index.rs`), so a file the
 index lists but the disk lacks resolves to ENOENT, not an id whose read
 fails (a zstd title on a read-only exFAT image aborted on that read; the
-image answered `access("/app0", W_OK)` with EPERM, not EROFS).
+image answered `access("/app0", W_OK)` with EPERM, not EROFS). And a
+read-only /app0 keeps indexed loose files as indexed, as retail does:
+unlink, rename and a writing open of one fail EROFS (an exclusive create
+EEXIST), and a resolve of one
+whose live size differs from the index answers ENOENT (`ro_refused`,
+`ro_open_refused`; a ShadowMount folder install answered EPERM yet took
+writes, and Unreal titles there deleted a file between its APR resolve
+and read, docs/writable-app0.md).
 
 ## Layout
 

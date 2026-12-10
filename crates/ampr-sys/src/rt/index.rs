@@ -784,6 +784,7 @@ const O_RDONLY: c_int = 0x0;
 const O_WRONLY: c_int = 0x1;
 const O_CREAT: c_int = 0x200;
 const O_TRUNC: c_int = 0x400;
+const O_EXCL: c_int = 0x800;
 const O_DIRECTORY: c_int = 0x20000;
 const S_IRWU: SceKernelMode = 0o600; // SCE_KERNEL_S_IRWU
 const S_IFMT: u16 = 0o170000;
@@ -2796,7 +2797,16 @@ unsafe fn open_resolved(
                     return posix_return_from_sce(rc);
                 }
             }
-            let Some(mut fd) = (unsafe { open_hit_path(l, pbuf, path, flags, mode, real) }) else {
+            let (rw, packed) = (rw::app0_writable(), unsafe { hit_is_packed(l) });
+            let refused = ro_open_refused(flags, rw, packed);
+            if refused != 0 {
+                set_errno(refused);
+                return -1;
+            }
+            // A read-only O_CREAT open must not create a missing loose hit.
+            let hit_flags = if rw || packed { flags } else { flags & !O_CREAT };
+            let Some(mut fd) = (unsafe { open_hit_path(l, pbuf, path, hit_flags, mode, real) })
+            else {
                 return unsafe { open_resolved(l, pbuf, path, flags, mode, real, handled) };
             };
             // A loose file the game unlinked, then removed its real parent:
@@ -2917,6 +2927,23 @@ fn indexed_access_errno(state: Resident, mode: c_int, rw: bool, packed: bool) ->
 /// first; a read-only /app0 makes none.
 fn create_needs_parents(flags: c_int, rw: bool) -> bool {
     rw && flags & O_CREAT != 0
+}
+
+/// A read-only /app0 keeps loose hits as shipped, as retail does: an
+/// exclusive create of one fails EEXIST (checked first, as the kernel
+/// does), an open that writes or truncates one EROFS (see `ro_refused`).
+/// 0 when the open may go on.
+fn ro_open_refused(flags: c_int, rw: bool, packed: bool) -> c_int {
+    const O_ACCMODE: c_int = 3;
+    if rw || packed {
+        0
+    } else if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+        EEXIST
+    } else if flags & O_ACCMODE != O_RDONLY || flags & O_TRUNC != 0 {
+        EROFS
+    } else {
+        0
+    }
 }
 
 /// Writable /app0: a create under an indexed directory opens the index's
@@ -3146,8 +3173,66 @@ fn retry_or(same: bool, rc: c_int, err: c_int, retry: impl FnOnce() -> c_int) ->
     }
 }
 
-/// `posix_unlink_impl`: direct first; on ENOENT/ENOTDIR retry the indexed path.
+/// Whether a read-only /app0 refuses an unlink or rename of `path`, and
+/// its trace letter. On retail /app0 is read-only, so a file the game
+/// resolved for APR reads cannot go away before the read. Unreal titles
+/// in a folder install deleted `gameusersettings.ini` between the two and
+/// aborted on every other launch (#130); that mount answered EPERM to
+/// W_OK, so the runtime keeps it read-only. Loose hits only (a packed one
+/// has no real file to remove); `dirs` refuses indexed directories too.
+/// Paths go through the index's own normalization, as every hook does: a
+/// compat guard against the game's own spelling, not a sandbox.
+#[inline(never)]
+unsafe fn ro_refused(path: *const c_char, dirs: bool) -> (bool, u8) {
+    let mut pbuf: EntryPath = [0; PATH_BUF];
+    let l = unsafe { lookup_resident(path, &mut pbuf, true) };
+    let refused = !rw::app0_writable()
+        && match l.state {
+            Resident::Hit => !unsafe { hit_is_packed(&l) },
+            Resident::Directory => dirs,
+            _ => false,
+        };
+    (refused, how(&l))
+}
+
+/// EROFS for a refused call, else `call`.
+fn refuse_or(refused: bool, call: impl FnOnce() -> c_int) -> c_int {
+    if refused {
+        set_errno(EROFS);
+        return -1;
+    }
+    call()
+}
+
+/// Unlink, refused on an indexed loose file of a read-only /app0. The
+/// debug trace keeps every unlink the index covers ('u'), whatever its
+/// result; 'x' paths (outside /app0, pkg mode's /app0/kraken/) are not game
+/// files.
 unsafe fn unlink_impl(path: *const c_char) -> c_int {
+    let (refused, how) = unsafe { ro_refused(path, false) };
+    let rc = refuse_or(refused, || unsafe { unlink_fs(path) });
+    if how != b'x' {
+        stats::fs_note(b'u', how, rc as i64, path);
+    }
+    rc
+}
+
+/// Rename, refused when either side is an indexed loose file or directory
+/// of a read-only /app0. The debug trace keeps both sides ('n').
+unsafe fn rename_impl(from: *const c_char, to: *const c_char) -> c_int {
+    let (from_refused, from_how) = unsafe { ro_refused(from, true) };
+    let (to_refused, to_how) = unsafe { ro_refused(to, true) };
+    let rc = refuse_or(from_refused || to_refused, || unsafe { rename_fs(from, to) });
+    for (how, p) in [(from_how, from), (to_how, to)] {
+        if how != b'x' {
+            stats::fs_note(b'n', how, rc as i64, p);
+        }
+    }
+    rc
+}
+
+/// `posix_unlink_impl`: direct first; on ENOENT/ENOTDIR retry the indexed path.
+unsafe fn unlink_fs(path: *const c_char) -> c_int {
     let saved_errno = errno();
     let rc = unsafe { real_posix_unlink(path) };
     let err = if rc == -1 { errno() } else { 0 };
@@ -3176,7 +3261,7 @@ unsafe fn unlink_impl(path: *const c_char) -> c_int {
 }
 
 /// `posix_rename_impl`: as unlink, resolving either side through the index.
-unsafe fn rename_impl(from: *const c_char, to: *const c_char) -> c_int {
+unsafe fn rename_fs(from: *const c_char, to: *const c_char) -> c_int {
     let saved_errno = errno();
     let rc = unsafe { real_posix_rename(from, to) };
     let err = if rc == -1 { errno() } else { 0 };
@@ -3621,7 +3706,9 @@ pub unsafe fn ampr_index_resolve_path_to_id(
 /// costs one stat only for a loose file; packed files are answered from
 /// the index. 0, -ENOENT, or -EIO when the stored path could not be
 /// read. The size stays the index's: the read checks its range against
-/// it.
+/// it. So on a read-only /app0 a file whose size differs from the index
+/// (one the game rewrote in an earlier launch) resolves to ENOENT too:
+/// its read would fail short or return a cut-off prefix.
 #[inline(never)]
 unsafe fn live_loose_resolve(path: *const c_char) -> c_int {
     let mut pbuf: EntryPath = [0; PATH_BUF];
@@ -3632,6 +3719,12 @@ unsafe fn live_loose_resolve(path: *const c_char) -> c_int {
     let mut sb = core::mem::MaybeUninit::<Stat>::uninit();
     let st = sb.as_mut_ptr().cast();
     let r = unsafe { hit_call(&mut l, &mut pbuf, path, true, |p| real_posix_stat(p, st)) };
+    if matches!(r, Loose::Done(0))
+        && !rw::app0_writable()
+        && unsafe { sb.assume_init_ref() }.st_size as u64 != l.entry.size as u64
+    {
+        return -ENOENT;
+    }
     live_resolve_rc(r, errno())
 }
 
@@ -4122,6 +4215,24 @@ pub(crate) mod tests {
             assert!(!create_needs_parents(flags, true));
             assert!(!create_needs_parents(flags, false));
         }
+    }
+
+    /// A read-only /app0 refuses an open that writes or truncates a loose
+    /// hit (EROFS) or creates it exclusively (EEXIST); reads, packed hits
+    /// and a writable /app0 pass.
+    #[test]
+    fn ro_open_refused_only_for_loose_writes() {
+        for flags in [O_WRONLY, 2, O_RDONLY | O_TRUNC, O_WRONLY | O_CREAT | O_TRUNC] {
+            assert_eq!(ro_open_refused(flags, false, false), EROFS);
+            assert_eq!(ro_open_refused(flags, true, false), 0);
+            assert_eq!(ro_open_refused(flags, false, true), 0);
+        }
+        for flags in [O_RDONLY | O_CREAT | O_EXCL, O_WRONLY | O_CREAT | O_EXCL] {
+            assert_eq!(ro_open_refused(flags, false, false), EEXIST);
+            assert_eq!(ro_open_refused(flags, true, false), 0);
+        }
+        assert_eq!(ro_open_refused(O_RDONLY, false, false), 0);
+        assert_eq!(ro_open_refused(O_RDONLY | O_CREAT, false, false), 0);
     }
 
     #[test]
