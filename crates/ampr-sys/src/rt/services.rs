@@ -371,7 +371,8 @@ pub unsafe extern "C" fn sceKernelAprGetFileStat_emul(
     core::ptr::write_bytes(st, 0, 1);
     (*st).st_size = e.size as i64;
     (*st).st_mode = 0o100000 | 0o777; // S_IFREG | 0777
-    (*st).st_mtim.tv_sec = e.mtime;
+    // Never 0, as in `date_undated` (rt/index.rs).
+    (*st).st_mtim.tv_sec = if e.mtime == 0 { 1 } else { e.mtime };
     0
 }
 
