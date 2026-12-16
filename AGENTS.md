@@ -189,6 +189,9 @@ of its own SDK, so it never saved. Every other mount, BUSY included,
 passes through, as does every unmount (shared save mounts are under
 "Removed"). The debug build adds pass-through probes on 14
 more save and dialog calls (`probe` in `rt/save.rs`, `fs V` lines).
+A stat of an indexed /app0 path never answers mtime 0 (`date_undated` in
+`rt/index.rs`): an installed .pkg can carry no dates, and Ghost of Tsushima
+reads 0 as "not changed", skips its level catalog and stays black.
 CI (`.github/workflows/build.yml`) runs the same commands; a pushed `v*` tag creates a draft release with both `.sprx` and `SHA256SUMS`.
 
 ## Conventions
