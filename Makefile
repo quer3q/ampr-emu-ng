@@ -9,6 +9,11 @@ BUILD_MAKEFILE := $(lastword $(MAKEFILE_LIST))
 
 # 1 = debug build: TCP metrics endpoint on port 9090 (rt/exports.rs, rt/stats.rs).
 AMPR_MEM_REPORT ?= 0
+# Build profile: universal (default, full 80 MiB index + 4 workers / 12
+# pipelines + 32 MiB cache for packed and loose titles) or plain (opt-in
+# low-memory profile for unpacked loose-file titles with no packs: 24 MiB
+# index + 1 worker / 1 pipeline + 4 MiB release cache, ~41.5 MiB PT_LOAD).
+AMPR_PROFILE ?= universal
 # Internal pool size in bytes, read by rt/runtime_memory.rs: all runtime
 # memory. It holds the Index 80 MiB (the compiled index view, the pack index
 # tables kept after the mount and the transient build buffers) and
@@ -101,12 +106,23 @@ AMPR_MEM_REPORT ?= 0
 # did (a title had 42 MiB of direct memory free during play), and flexible
 # memory had 0-28 MiB free in another title (debug /metrics flex_* and the
 # former direct memory lines).
+ifeq ($(AMPR_PROFILE),universal)
 AMPR_INTERNAL_POOL_SIZE ?= 0x9030000
 # Debug build pool (passed to it as AMPR_INTERNAL_POOL_SIZE by `dist`):
 # T minus the debug non-pool part, 142.80 MiB, the same fixed caps as
 # release and a cache 1.39 MiB smaller; host tests build with it
 # (rt/runtime_memory.rs `DEFAULT_POOL_SIZE`).
 AMPR_DEBUG_POOL_SIZE ?= 0x8ECC000
+else ifeq ($(AMPR_PROFILE),plain)
+# Plain-folder profile: Index 24 MiB + Buffer 3.11 MiB (1 worker, 1
+# pipeline) + Sites 1.75 MiB + Stack 2 MiB = 30.86 MiB fixed, plus 4 MiB
+# release cache -> 0x22DC000 (34.86 MiB) release pool; debug pool fitted
+# to match release PT_LOAD within one 16 KiB page.
+AMPR_INTERNAL_POOL_SIZE ?= 0x22DC000
+AMPR_DEBUG_POOL_SIZE ?= 0x2174000
+else
+$(error AMPR_PROFILE must be universal or plain, got '$(AMPR_PROFILE)')
+endif
 # Pread pool threads: at most 8 (tune::RELEASE_PREAD_THREADS; 6 before
 # lane EOP overlap, which queues the pool: AGENTS.md), grown by
 # backlog and kept until pressure mode gives them back, within the
@@ -135,7 +151,11 @@ AMPR_DEBUG_POOL_SIZE ?= 0x8ECC000
 # creation (pressure mode) asks for thread slots back.
 # 4: decode takes 14-29 us per chunk and ~0.21 cores on a zstd title, and
 # 4 vs 8 gave 312 vs 315 us game wait per read (debug /metrics).
+ifeq ($(AMPR_PROFILE),plain)
+AMPR_PACK_WORKERS ?= 1
+else
 AMPR_PACK_WORKERS ?= 4
+endif
 # Pack read pipelines (1..32), read by rt/pack/mod.rs and rt/tune.rs: the
 # slot count and the default pipeline count, debug build too, so the debug
 # `pipelines` knob stops at it (build with 32 to tune above 12).
@@ -144,7 +164,11 @@ AMPR_PACK_WORKERS ?= 4
 # pipeline count (rt/pack/worker.rs `buffer_split`). 12: a
 # zstd title used at most 9-10 of 16, and 12 vs 16 gave 312 vs 315 us game
 # wait per read; at 6 it used all 6, 333 vs 345 us at 16 (debug /metrics).
+ifeq ($(AMPR_PROFILE),plain)
+AMPR_PACK_PIPELINES ?= 1
+else
 AMPR_PACK_PIPELINES ?= 12
+endif
 # Every pack format (zstd, LZ4, pkg), titles with packs only:
 # libkernel internal-entry hooks that route through the index, bit i = hook
 # id 84 + i (rt/sys.rs: _open .. sceKernelFcntl, 12 bits). The measurements
@@ -190,7 +214,7 @@ AMPR_BETA ?= 0
 # sets A to "1 B=2": B keeps its default and the shell splits A when it runs
 # cargo, so a dist run with the pool knobs in one argument built a debug
 # PRX identical to the default one (out/*/obj/build-config.txt).
-BUILD_KNOBS := AMPR_MEM_REPORT AMPR_INTERNAL_POOL_SIZE AMPR_DEBUG_POOL_SIZE \
+BUILD_KNOBS := AMPR_MEM_REPORT AMPR_PROFILE AMPR_INTERNAL_POOL_SIZE AMPR_DEBUG_POOL_SIZE \
   AMPR_PACK_WORKERS AMPR_PACK_PIPELINES AMPR_PACK_LIBC_HOOKS \
   AMPR_GIT_REV AMPR_BETA
 $(foreach k,$(BUILD_KNOBS),$(if $(filter 1,$(words $($(k)))),,\
@@ -239,7 +263,7 @@ PRX_LDFLAGS := \
 
 .DELETE_ON_ERROR:
 .DEFAULT_GOAL := all
-.PHONY: all verify dist clean FORCE
+.PHONY: all verify verify-dist dist clean FORCE
 
 all: $(PRX) $(SPRX)
 
@@ -252,6 +276,7 @@ $(BUILD_CONFIG): FORCE
 	  printf '%s\n' 'PRX_LD=$(PRX_LD)'; \
 	  printf '%s\n' 'RUST_CARGO=$(RUST_CARGO)'; \
 	  printf '%s\n' 'AMPR_MEM_REPORT=$(AMPR_MEM_REPORT)'; \
+	  printf '%s\n' 'AMPR_PROFILE=$(AMPR_PROFILE)'; \
 	  printf '%s\n' 'AMPR_INTERNAL_POOL_SIZE=$(AMPR_INTERNAL_POOL_SIZE)'; \
 	  printf '%s\n' 'AMPR_PACK_WORKERS=$(AMPR_PACK_WORKERS)'; \
 	  printf '%s\n' 'AMPR_PACK_PIPELINES=$(AMPR_PACK_PIPELINES)'; \
@@ -273,7 +298,7 @@ RUST_SOURCES := $(wildcard crates/*/src/*.rs crates/*/src/*/*.rs crates/*/src/*/
 
 $(RUST_STATICLIB): Cargo.toml Cargo.lock $(RUST_SOURCES) $(RUST_TARGET) $(BUILD_MAKEFILE) $(BUILD_CONFIG)
 	CC_x86_64_ps5_freebsd=$(PS5_PAYLOAD_SDK)/bin/prospero-clang AR_x86_64_ps5_freebsd=$(PS5_PAYLOAD_SDK)/bin/prospero-ar CRATE_CC_NO_DEFAULTS=1 CFLAGS_x86_64_ps5_freebsd="$(ZSTD_CFLAGS)" \
-	RUSTC_BOOTSTRAP=1 AMPR_INTERNAL_POOL_SIZE=$(AMPR_INTERNAL_POOL_SIZE) AMPR_PACK_WORKERS=$(AMPR_PACK_WORKERS) AMPR_PACK_PIPELINES=$(AMPR_PACK_PIPELINES) AMPR_PACK_LIBC_HOOKS=$(AMPR_PACK_LIBC_HOOKS) AMPR_GIT_REV=$(AMPR_GIT_REV) AMPR_BETA=$(AMPR_BETA) CARGO_TARGET_DIR=$(abspath $(OUT)/cargo) \
+	RUSTC_BOOTSTRAP=1 AMPR_PROFILE=$(AMPR_PROFILE) AMPR_INTERNAL_POOL_SIZE=$(AMPR_INTERNAL_POOL_SIZE) AMPR_PACK_WORKERS=$(AMPR_PACK_WORKERS) AMPR_PACK_PIPELINES=$(AMPR_PACK_PIPELINES) AMPR_PACK_LIBC_HOOKS=$(AMPR_PACK_LIBC_HOOKS) AMPR_GIT_REV=$(AMPR_GIT_REV) AMPR_BETA=$(AMPR_BETA) CARGO_TARGET_DIR=$(abspath $(OUT)/cargo) \
 	  $(RUST_CARGO) build -Z build-std=core,alloc -Z json-target-spec \
 	    --release --target $(RUST_TARGET) -p ampr-sys $(if $(filter 1,$(AMPR_MEM_REPORT)),--features mem_report)
 
@@ -364,13 +389,18 @@ verify: all
 	  --fself-version $(PROSPERO_200_FSELF_VERSION)
 	$(PYTHON) tools/check_stack_frames.py $(PRX)
 
+DIST_OUT ?= out
+
+# Release and debug SPRX, verified (without overwriting root .sprx files).
+verify-dist:
+	$(MAKE) verify OUT=$(DIST_OUT)/release AMPR_MEM_REPORT=0
+	$(MAKE) verify OUT=$(DIST_OUT)/debug AMPR_MEM_REPORT=1 AMPR_INTERNAL_POOL_SIZE=$(AMPR_DEBUG_POOL_SIZE)
+	$(PYTHON) tools/verify_payload_prx.py --prx-totals $(DIST_OUT)/release/libSceAmpr.prx $(DIST_OUT)/debug/libSceAmpr.prx
+
 # Release and debug SPRX, verified, copied to the project root.
-dist:
-	$(MAKE) verify OUT=out/release AMPR_MEM_REPORT=0
-	$(MAKE) verify OUT=out/debug AMPR_MEM_REPORT=1 AMPR_INTERNAL_POOL_SIZE=$(AMPR_DEBUG_POOL_SIZE)
-	$(PYTHON) tools/verify_payload_prx.py --prx-totals out/release/libSceAmpr.prx out/debug/libSceAmpr.prx
-	cp out/release/libSceAmpr.sprx libSceAmpr.sprx
-	cp out/debug/libSceAmpr.sprx libSceAmpr-debug.sprx
+dist: verify-dist
+	cp $(DIST_OUT)/release/libSceAmpr.sprx libSceAmpr.sprx
+	cp $(DIST_OUT)/debug/libSceAmpr.sprx libSceAmpr-debug.sprx
 
 clean:
 	rm -rf out

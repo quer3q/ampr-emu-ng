@@ -53,7 +53,15 @@ const MIB: usize = 1 << 20;
 /// file (computed from a 242,409-file index: 21.74 MiB with its chunk
 /// table), 16 MiB more than the 64 MiB before it, taken by a larger PRX
 /// (Makefile `AMPR_INTERNAL_POOL_SIZE`), not from another ledger.
-pub(crate) const INDEX_MEMORY_MAX: usize = 80 * MIB;
+/// 80 MiB in the default `universal` profile; 24 MiB in `AMPR_PROFILE=plain`
+/// (unpacked loose-file titles with no pack chunk tables: covers ~525,000
+/// files in a compiled `ampr_emu.index` view and >200,000 files in a
+/// walk-built `AMPRIDX3`).
+pub(crate) const INDEX_MEMORY_MAX: usize = if super::runtime_memory::PLAIN_PROFILE {
+    24 * MIB
+} else {
+    80 * MIB
+};
 
 /// Cap on cache memory: what the pool has left after the Index and Buffer
 /// caps, the fixed sites budget and the thread stack block, rounded down to
@@ -115,7 +123,7 @@ const _: () = assert!(
 const _: () = assert!(
     CACHE_MEMORY_MAX as u64 >= crate::rt::pack::AMPR_EMU_PACK_DECODED_CACHE_MIN_BYTES
         && CACHE_MEMORY_MAX as u64 <= crate::rt::pack::AMPR_EMU_PACK_DECODED_CACHE_MAX_BYTES,
-    "the pool leaves the decoded cache outside its 16 MiB minimum or its maximum"
+    "the pool leaves the decoded cache outside its minimum or its maximum"
 );
 
 /// Who an allocation is for; each kind has its own ledger and cap.
@@ -661,9 +669,15 @@ mod tests {
 
     #[test]
     fn caps_and_sites_fit_the_pool() {
-        assert_eq!(INDEX_MEMORY_MAX, 80 << 20);
-        assert_eq!(BUFFER_DECODERS, 4);
-        assert_eq!(BUFFER_MEMORY_MAX, ((4 + 12 * 2) << 20) + 4 * (112 << 10));
+        if crate::rt::runtime_memory::PLAIN_PROFILE {
+            assert_eq!(INDEX_MEMORY_MAX, 24 << 20);
+            assert_eq!(BUFFER_DECODERS, 1);
+            assert_eq!(BUFFER_MEMORY_MAX, ((1 + 2) << 20) + (112 << 10));
+        } else {
+            assert_eq!(INDEX_MEMORY_MAX, 80 << 20);
+            assert_eq!(BUFFER_DECODERS, 4);
+            assert_eq!(BUFFER_MEMORY_MAX, ((4 + 12 * 2) << 20) + 4 * (112 << 10));
+        }
         assert_eq!(STACK_MEMORY_MAX, 2 << 20);
         // Host tests build with the debug pool, the smaller of the two.
         assert_eq!(
@@ -716,12 +730,24 @@ mod tests {
         let fixed = INDEX_MEMORY_MAX + BUFFER_MEMORY_MAX + POOL_SITES_BUDGET + STACK_MEMORY_MAX;
         assert_eq!(CACHE_MEMORY_MAX, (STATIC_POOL_SIZE - fixed) / PAGE * PAGE);
         assert_eq!(CACHE_MEMORY_MAX % PAGE, 0);
-        // The debug pool next to the 32 MiB-cache release pool, 0x8ecc000
-        // (142.80 MiB): 80 + 28.44 + 1.75 + 2 MiB fixed, the cache 30.61 MiB.
-        assert_eq!(STATIC_POOL_SIZE, 0x8ec_c000);
         assert_eq!(POOL_SITES_BUDGET, 0x1c_0000);
-        assert_eq!(CACHE_MEMORY_MAX, 0x8ec_c000 - fixed);
-        assert_eq!(CACHE_MEMORY_MAX, 32_096_256);
+        if crate::rt::runtime_memory::PLAIN_PROFILE {
+            // Plain debug pool next to the 4 MiB-cache release pool, 0x2174000
+            // (33.45 MiB): 24 + 3.11 + 1.75 + 2 MiB fixed, the cache 2.59 MiB.
+            assert_eq!(STATIC_POOL_SIZE, 0x217_4000);
+            assert_eq!(CACHE_MEMORY_MAX, 0x217_4000 - fixed);
+            assert_eq!(CACHE_MEMORY_MAX, 2_719_744);
+            assert_eq!(
+                crate::rt::pack::AMPR_EMU_PACK_DECODED_CACHE_MIN_BYTES,
+                1 << 20
+            );
+        } else {
+            // The debug pool next to the 32 MiB-cache release pool, 0x8ecc000
+            // (142.80 MiB): 80 + 28.44 + 1.75 + 2 MiB fixed, the cache 30.61 MiB.
+            assert_eq!(STATIC_POOL_SIZE, 0x8ec_c000);
+            assert_eq!(CACHE_MEMORY_MAX, 0x8ec_c000 - fixed);
+            assert_eq!(CACHE_MEMORY_MAX, 32_096_256);
+        }
     }
 
     #[test]
@@ -748,8 +774,13 @@ mod tests {
             (2 << 20, 1 << 20)
         );
         assert_eq!(page_round(PACK_PIPELINE_IO_BYTES), PACK_PIPELINE_IO_BYTES);
-        // Host tests build with the default knobs.
-        assert_eq!((BUFFER_WORKERS, BUFFER_PIPELINES), (4, 12));
+        // Host tests build with the default knobs for the active profile.
+        let expected = if crate::rt::runtime_memory::PLAIN_PROFILE {
+            (1, 1)
+        } else {
+            (4, 12)
+        };
+        assert_eq!((BUFFER_WORKERS, BUFFER_PIPELINES), expected);
         let mut l = Ledgers::new();
         // Decode buffers are taken at the worker start, before the windows; a zstd
         // worker takes its decoder workspace when it starts.
@@ -951,7 +982,11 @@ mod tests {
         );
         // 104-120 B/file at 48-byte paths; past 2^19 records the hash
         // table doubles, and the cap ends inside that step.
-        assert_eq!(lo, 699_050);
+        if crate::rt::runtime_memory::PLAIN_PROFILE {
+            assert_eq!(lo, 233_016);
+        } else {
+            assert_eq!(lo, 699_050);
+        }
         assert!(resident_for(lo + 1) > INDEX_MEMORY_MAX);
     }
 
@@ -960,9 +995,39 @@ mod tests {
     fn index_notice_reports_the_cap() {
         let mut buf = [0u8; 128];
         let n = index_cap_notice(INDEX_MEMORY_MAX + MIB, &mut buf);
+        let cap_mib = INDEX_MEMORY_MAX / MIB;
         assert_eq!(
             std::str::from_utf8(&buf[..n]).unwrap(),
-            "ampr-emu-ng: index needs 81 MiB, over the 80 MiB cap; packed files not served"
+            format!(
+                "ampr-emu-ng: index needs {} MiB, over the {} MiB cap; packed files not served",
+                cap_mib + 1,
+                cap_mib
+            )
         );
+    }
+
+    /// Regression guard: `AMPR_PROFILE=plain` must actively shrink the pool
+    /// and caps instead of silently falling back to the 144 MiB universal layout.
+    #[test]
+    fn plain_profile_env_shrinks_pool_and_ledgers() {
+        let is_plain_env = option_env!("AMPR_PROFILE") == Some("plain");
+        assert_eq!(crate::rt::runtime_memory::PLAIN_PROFILE, is_plain_env);
+        if is_plain_env {
+            assert_eq!(INDEX_MEMORY_MAX, 24 * MIB);
+            assert_eq!((BUFFER_WORKERS, BUFFER_PIPELINES), (1, 1));
+            assert_eq!(
+                crate::rt::pack::AMPR_EMU_PACK_DECODED_CACHE_MIN_BYTES,
+                MIB as u64
+            );
+            assert_eq!(STATIC_POOL_SIZE, 0x217_4000);
+        } else {
+            assert_eq!(INDEX_MEMORY_MAX, 80 * MIB);
+            assert_eq!((BUFFER_WORKERS, BUFFER_PIPELINES), (4, 12));
+            assert_eq!(
+                crate::rt::pack::AMPR_EMU_PACK_DECODED_CACHE_MIN_BYTES,
+                16 * MIB as u64
+            );
+            assert_eq!(STATIC_POOL_SIZE, 0x8ec_c000);
+        }
     }
 }

@@ -37,9 +37,45 @@ pub(crate) const STATIC_POOL_SIZE: usize = {
     (v + SCE_KERNEL_PAGE_SIZE - 1) / SCE_KERNEL_PAGE_SIZE * SCE_KERNEL_PAGE_SIZE
 };
 
+/// Build profile from `AMPR_PROFILE`: `universal` (default) or `plain` (opt-in
+/// low-memory profile for unpacked loose-file titles with no packs). Any other
+/// value fails the build.
+pub(crate) const PLAIN_PROFILE: bool = match option_env!("AMPR_PROFILE") {
+    None => false,
+    Some(s) => parse_plain_profile(s.as_bytes()),
+};
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) const fn parse_plain_profile(s: &[u8]) -> bool {
+    if bytes_eq(s, b"universal") {
+        false
+    } else if bytes_eq(s, b"plain") {
+        true
+    } else {
+        panic!("AMPR_PROFILE: expected 'universal' or 'plain'")
+    }
+}
+
 /// The Makefile's `AMPR_DEBUG_POOL_SIZE`, the smaller of the two pools, so
 /// host tests check the tighter fit (and the smaller cache).
-pub(crate) const DEFAULT_POOL_SIZE: usize = 0x8ec_c000;
+pub(crate) const DEFAULT_POOL_SIZE: usize = if PLAIN_PROFILE {
+    0x217_4000
+} else {
+    0x8ec_c000
+};
 
 /// Compile-time number parser (Makefile knobs); a malformed value fails the build.
 pub(crate) const fn parse_size(s: &[u8]) -> usize {
@@ -953,5 +989,17 @@ mod pool_site_tests {
         }
         seen.sort_unstable();
         assert_eq!(seen, (0..ALLOWED.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn parse_plain_profile_accepts_known_profiles() {
+        assert!(!super::parse_plain_profile(b"universal"));
+        assert!(super::parse_plain_profile(b"plain"));
+    }
+
+    #[test]
+    #[should_panic(expected = "AMPR_PROFILE: expected 'universal' or 'plain'")]
+    fn parse_plain_profile_rejects_unknown_profile() {
+        let _ = super::parse_plain_profile(b"unknown");
     }
 }

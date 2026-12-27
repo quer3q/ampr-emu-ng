@@ -1157,9 +1157,19 @@ mod tests {
     /// each worker has a pipeline.
     #[test]
     fn buffer_split_fits_the_buffer_cap() {
-        assert_eq!(split(4, 12), (4, 12));
-        assert_eq!(split(8, 16), (8, 9));
-        assert_eq!(split(16, 16), (9, 9));
+        let universal_cap = ((4 + 12 * 2) << 20) + 4 * ampr_codec::ZSTD_DECODER_WORKSPACE;
+        assert_eq!(buffer_split(universal_cap, 4, 12), (4, 12));
+        assert_eq!(buffer_split(universal_cap, 8, 16), (8, 9));
+        assert_eq!(buffer_split(universal_cap, 16, 16), (9, 9));
+        let (w, p) = (
+            AMPR_EMU_PACK_WORKERS,
+            crate::rt::tune::RELEASE_PIPELINES as usize,
+        );
+        assert_eq!(split(w, p), (w, p));
+        if crate::rt::runtime_memory::PLAIN_PROFILE {
+            assert_eq!(split(4, 12), (1, 1));
+            assert_eq!(split(16, 16), (1, 1));
+        }
         assert_eq!(split(1, 0), (0, 0));
         let one = PACK_MAX_BLOCK_BYTES + ampr_codec::ZSTD_DECODER_WORKSPACE;
         assert_eq!(buffer_split(one + PACK_PIPELINE_IO_BYTES, 4, 12), (1, 1));

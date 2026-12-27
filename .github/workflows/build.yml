@@ -38,6 +38,10 @@ jobs:
           restore-keys: host-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
       - name: cargo test --workspace
         run: cargo test --workspace --locked
+      - name: cargo test --workspace (AMPR_PROFILE=plain)
+        run: AMPR_PROFILE=plain cargo test --workspace --locked
+      - name: cargo test --workspace (AMPR_PROFILE=plain, mem_report)
+        run: AMPR_PROFILE=plain cargo test --workspace --locked --features mem_report
 
   sprx:
     name: build sprx
@@ -54,6 +58,8 @@ jobs:
       # Main builds are betas: the launch notice reads v<version>-beta.<sha>.
       - name: make dist (Docker)
         run: ./ps5/build-docker.sh dist ${{ github.ref == 'refs/heads/main' && 'AMPR_BETA=1' || '' }}
+      - name: make verify-dist AMPR_PROFILE=plain (Docker)
+        run: ./ps5/build-docker.sh verify-dist AMPR_PROFILE=plain DIST_OUT=out/plain
       - name: sha256
         run: sha256sum libSceAmpr.sprx libSceAmpr-debug.sprx | tee SHA256SUMS
       - uses: actions/upload-artifact@v7

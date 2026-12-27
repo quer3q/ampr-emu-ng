@@ -745,6 +745,7 @@ pub(crate) const AMPR_EMU_PACK_VIRTUAL_DIRECTORY_SLOTS: usize = 256;
 /// wait per read, 312 vs 315 us (debug /metrics).
 pub(crate) const AMPR_EMU_PACK_WORKERS: u32 = match option_env!("AMPR_PACK_WORKERS") {
     Some(s) => super::runtime_memory::parse_size(s.as_bytes()) as u32,
+    None if super::runtime_memory::PLAIN_PROFILE => 1,
     None => 4,
 };
 const _: () = assert!(
@@ -761,7 +762,10 @@ pub(crate) const AMPR_EMU_PACK_DECODED_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// debug build starts up to `tune::pipelines()` of them; built outside the
 /// Makefile it keeps room for 32.
 pub(crate) const AMPR_EMU_PACK_PIPELINE_SLOTS: usize =
-    if super::tune::ON && option_env!("AMPR_PACK_PIPELINES").is_none() {
+    if super::tune::ON
+        && option_env!("AMPR_PACK_PIPELINES").is_none()
+        && !super::runtime_memory::PLAIN_PROFILE
+    {
         AMPR_EMU_PACK_PIPELINE_MAX
     } else {
         super::tune::RELEASE_PIPELINES as usize
@@ -848,7 +852,12 @@ pub(crate) const AMPR_EMU_PACK_OPEN_PACK_FD_CAP: u32 = 32;
 /// the Cache cap.
 pub(crate) const AMPR_EMU_PACK_DECODED_CACHE_BYTES: u64 =
     super::index_memory::CACHE_MEMORY_MAX as u64;
-pub(crate) const AMPR_EMU_PACK_DECODED_CACHE_MIN_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const AMPR_EMU_PACK_DECODED_CACHE_MIN_BYTES: u64 =
+    if super::runtime_memory::PLAIN_PROFILE {
+        1 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
 /// Decoded cache entries. 8192 entries of 16 KiB blocks held 128 MiB,
 /// less than the 135 MiB cache before it grows from the Index ledger, so a
 /// title of small blocks evicted with pages free (debug

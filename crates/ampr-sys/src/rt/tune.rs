@@ -35,6 +35,7 @@ pub(crate) const TUNE_PATH: &CStr = c"/data/ampr_emu_tune.txt";
 /// (debug /metrics).
 pub(crate) const RELEASE_PIPELINES: u32 = match option_env!("AMPR_PACK_PIPELINES") {
     Some(s) => super::runtime_memory::parse_size(s.as_bytes()) as u32,
+    None if super::runtime_memory::PLAIN_PROFILE => 1,
     None => 12,
 };
 /// Most pread pool threads, both builds (the pool starts at 1 and grows on
@@ -647,7 +648,12 @@ pub(crate) mod tests {
             (k.min, k.max, knob_value(PIPELINES)),
             (1, slots, RELEASE_PIPELINES)
         );
-        assert_eq!(RELEASE_PIPELINES, 12);
+        let expected_pipelines = if crate::rt::runtime_memory::PLAIN_PROFILE {
+            1
+        } else {
+            12
+        };
+        assert_eq!(RELEASE_PIPELINES, expected_pipelines);
         if ON {
             assert_eq!(pipelines(), RELEASE_PIPELINES as usize);
         }
@@ -674,7 +680,12 @@ pub(crate) mod tests {
         for (i, v) in defaults {
             assert_eq!(knob_value(i), v, "{}", KNOBS[i].name);
         }
-        assert_eq!(AMPR_EMU_PACK_WORKERS, 4);
+        let expected_workers = if crate::rt::runtime_memory::PLAIN_PROFILE {
+            1
+        } else {
+            4
+        };
+        assert_eq!(AMPR_EMU_PACK_WORKERS, expected_workers);
         assert_eq!(workers(), AMPR_EMU_PACK_WORKERS);
         assert_eq!(decoded_bytes(), AMPR_EMU_PACK_DECODED_CACHE_BYTES as usize);
         for bad in [
@@ -693,13 +704,15 @@ pub(crate) mod tests {
             assert_eq!(apply(bad), Err(bad), "{}", core::str::from_utf8(bad).unwrap());
         }
         assert_eq!(knob_value(WORKERS), AMPR_EMU_PACK_WORKERS);
-        assert_eq!(apply(b"workers=3&pipelines=5&decoded_mib=0"), Ok(()));
+        let valid_pipelines = 5u32.min(AMPR_EMU_PACK_PIPELINE_SLOTS as u32);
+        let cmd = format!("workers=3&pipelines={valid_pipelines}&decoded_mib=0");
+        assert_eq!(apply(cmd.as_bytes()), Ok(()));
         assert_eq!(
             (knob_value(WORKERS), knob_value(PIPELINES), knob_value(DECODED_MIB)),
-            (3, 5, 0)
+            (3, valid_pipelines, 0)
         );
         if ON {
-            assert_eq!((workers(), pipelines()), (3, 5));
+            assert_eq!((workers(), pipelines()), (3, valid_pipelines as usize));
             assert_eq!(decoded_bytes(), 0);
         }
         for (i, v) in defaults {
@@ -711,15 +724,22 @@ pub(crate) mod tests {
     #[test]
     fn saved_values_round_trip() {
         let _lock = knob_lock();
-        assert_eq!(apply(b"workers=3&pipelines=7"), Ok(()));
+        let p1 = 7u32.min(AMPR_EMU_PACK_PIPELINE_SLOTS as u32);
+        let p2 = 4u32.min(AMPR_EMU_PACK_PIPELINE_SLOTS as u32);
+        let cmd1 = format!("workers=3&pipelines={p1}");
+        assert_eq!(apply(cmd1.as_bytes()), Ok(()));
         let saved: Vec<u32> = KNOBS.iter().map(|k| k.v.load(Relaxed)).collect();
         let mut buf = [0u8; 1024];
         let len = render(&mut buf);
         let file = buf[..len].to_vec();
         let text = String::from_utf8(file.clone()).unwrap();
-        assert!(text.contains("workers=3\n") && text.contains("pipelines=7\n"), "{text}");
+        assert!(
+            text.contains("workers=3\n") && text.contains(&format!("pipelines={p1}\n")),
+            "{text}"
+        );
         assert!(text.contains(&format!("decoded_mib={DECODED_MIB_DEFAULT}\n")), "{text}");
-        assert_eq!(apply(b"workers=2&pipelines=4&decoded_mib=48"), Ok(()));
+        let cmd2 = format!("workers=2&pipelines={p2}&decoded_mib=48");
+        assert_eq!(apply(cmd2.as_bytes()), Ok(()));
         assert_eq!(apply(&file), Ok(()));
         let loaded: Vec<u32> = KNOBS.iter().map(|k| k.v.load(Relaxed)).collect();
         assert_eq!(loaded, saved);
